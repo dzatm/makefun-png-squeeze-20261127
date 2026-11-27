@@ -3,8 +3,10 @@
 // RGBA PNG, look at what the image actually holds (opaque? grey? at most 256 colours? one
 // transparent key colour?), build the candidate PNG forms that hold it exactly (palette in two
 // orders, grey, grey+alpha, RGB, RGBA, each with a tRNS key where one applies), screen the
-// filter strategies for each form with zlib, and write the smallest result. Everything is a pure
-// function of the input bytes: no clock, no randomness, fixed candidate order, first wins ties.
+// filter strategies for each form with zlib (fixed filters, two per-row heuristics, and brute
+// force where per-row choice matters), compress the winner with an optimal-parse deflate, and
+// write the smallest result. Everything is a pure function of the input bytes: no clock, no
+// randomness, fixed candidate order, first wins ties.
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, deflateSync, inflateSync } from 'node:zlib';
@@ -350,13 +352,20 @@ function filteredData(samples, width, height, bpp, choice) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
+    // Brute force weighs each filter by really compressing the trial row (filter byte
+    // included) with the bytes already chosen as its dictionary, so a filter that keeps
+    // a repeat of an earlier row scores the match it preserves. The dictionary is the
+    // last 32 KiB written, which is all deflate can reach back to anyway.
+    const dict = choice === 'brute' && at > 0 ? raw.subarray(Math.max(0, at - 32768), at) : null;
     let bestType = 0;
     let bestCost = Infinity;
     for (let t = 0; t < 5; t++) {
       filterInto(t, cur, prev, bpp, trials[t].subarray(1));
       let cost;
       if (choice === 'minsum') cost = signedCost(trials[t].subarray(1));
-      else cost = pairsCost(trials[t].subarray(1), seen, ++stamp);
+      else if (choice === 'brute') {
+        cost = deflateSync(trials[t], dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
+      } else cost = pairsCost(trials[t].subarray(1), seen, ++stamp);
       if (cost < bestCost) {
         bestCost = cost;
         bestType = t;
@@ -407,7 +416,7 @@ function pngBytes(width, height, form, idat) {
    A zlib stream whose deflate blocks are parsed by dynamic programming: for every position we
    precompute the longest match and the nearest distance for each short length, then a shortest-
    path parse under the current Huffman costs chooses literals vs matches; frequencies from that
-   parse rebuild the Huffman codes and the parse runs again. Blocks of 256 KiB get their own
+   parse rebuild the Huffman codes and the parse runs again. Each 256 KiB block gets its own
    Huffman tables. Pure function of the input bytes. */
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
@@ -520,10 +529,10 @@ function hash4(d, i) {
 /** For every position: the longest match, and the nearest distance achieving each length 3..10.
    rowStride (bytes per filtered row, 0 = none) seeds candidates exactly 1-4 rows above, where
    screenshot repeats live; that recovers most of what a very deep hash chain would find.
-   A per-position compare budget (1024 byte steps) caps pathological periodic data where
-   every candidate compares hundreds of bytes; a truncated compare still yields a verified
-   prefix length, so matches stay correct. */
-function computeMatches(data, chainLong, chainShort, rowStride) {
+   A per-position compare budget caps pathological periodic data where every candidate
+   compares hundreds of bytes; a truncated compare still yields a verified prefix length,
+   so matches stay correct. */
+function computeMatches(data, chainLong, chainShort, rowStride, budgetInit) {
   const n = data.length;
   const bestLen = new Uint16Array(n);
   const bestDist = new Uint16Array(n);
@@ -551,7 +560,7 @@ function computeMatches(data, chainLong, chainShort, rowStride) {
       const b0 = d[i];
       const b1 = d[i + 1];
       const b2 = d[i + 2];
-      let budget = 1024;
+      let budget = budgetInit;
       // Short walk on the 3-byte chain: nearest distances for lengths 3..10.
       let cand = head3[hash3(d, i)];
       let chain = chainShort;
@@ -848,22 +857,43 @@ function adler32(data) {
   return ((b << 16) | a) >>> 0;
 }
 
-const DEFLATE_BLOCK = 262144;
-
 function deflateOptimal(data, rowStride) {
-  const matches = computeMatches(data, 96, 32, rowStride);
-  const rounds = data.length <= 1100000 ? 3 : 2;
+  // Small filtered data (palette, grey) affords deeper match chains; large data (RGB,
+  // RGBA) keeps the shallower search that already finds its matches. The parse/Huffman
+  // iteration converges by the fourth round on large data and the fifth on small; the
+  // compare budget of 4096 steps recovers long periodic matches a tighter budget
+  // truncated. Blocks of 256 KiB beat finer splits on all but one practice image.
+  const small = data.length <= 1100000;
+  const matches = computeMatches(data, small ? 256 : 96, small ? 64 : 32, rowStride, 4096);
+  const rounds = small ? 5 : 4;
+  const blockSize = 262144;
   const bw = new BitWriter();
   const n = data.length;
-  const blocks = Math.max(1, Math.ceil(n / DEFLATE_BLOCK));
+  const blocks = Math.max(1, Math.ceil(n / blockSize));
   for (let blk = 0; blk < blocks; blk++) {
-    const start = blk * DEFLATE_BLOCK;
-    const end = Math.min(n, start + DEFLATE_BLOCK);
+    const start = blk * blockSize;
+    const end = Math.min(n, start + blockSize);
     let litCost = new Float64Array(286).fill(8);
     let distCost = new Float64Array(30).fill(5);
     let parsed = null;
+    let prevLen = null;
+    let prevDist = null;
     for (let r = 0; r < rounds; r++) {
       parsed = dpBlock(data, start, end, matches, litCost, distCost);
+      // A repeated parse means the costs have converged: the next round would rebuild
+      // the same codes and choose the same tokens, so stop here.
+      if (prevLen !== null && prevLen.length === parsed.tokLen.length) {
+        let same = true;
+        for (let t = 0; t < prevLen.length; t++) {
+          if (prevLen[t] !== parsed.tokLen[t] || prevDist[t] !== parsed.tokDist[t]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) break;
+      }
+      prevLen = parsed.tokLen;
+      prevDist = parsed.tokDist;
       const { litFreq, distFreq } = tokenFrequencies(data, start, parsed.tokLen, parsed.tokDist);
       const ll = huffmanLengths(litFreq, 15);
       const dl = huffmanLengths(distFreq, 15);
@@ -889,6 +919,7 @@ function deflateOptimal(data, rowStride) {
 /* ---------------- squeeze one image ---------------- */
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const FINAL_OPTS = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY };
+const FINAL_OPTS8 = { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
 function overheadOf(form) {
   return (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
@@ -897,44 +928,85 @@ function overheadOf(form) {
 function squeeze(rgba, width, height) {
   const info = analyse(rgba);
   const forms = formsOf(rgba, info);
-  // Screen: every form x its filter choices, weighed at zlib level 6.
+  // Screen: every form x its filter choices, weighed at zlib level 6. The two smallest
+  // candidates are kept: the level-6 ranking can flip under the optimal parse, so a
+  // near-tie on small data gets both parses below.
   let best = null;
+  let second = null;
+  const consider = (form, data, bytes, streamLen) => {
+    const cand = { form, data, bytes, streamLen };
+    if (best === null || bytes < best.bytes) {
+      second = best;
+      best = cand;
+    } else if (second === null || bytes < second.bytes) second = cand;
+  };
+  // Brute-force filtering (each row's filter chosen by compressing it against the rows
+  // before it) only pays when per-row choice matters, so it runs only for a channel form
+  // whose adaptive heuristics already rival its best fixed filter. When every adaptive
+  // choice loses clearly to a fixed filter, the image's repeats live between rows at
+  // scattered offsets and brute force's greedy rows break more than they save.
+  const bruteForms = [];
   for (const form of forms) {
-    const choices = form.colourType === 3 ? [0, 'minsum'] : [0, 1, 2, 4, 'minsum', 'pairs'];
+    const choices = form.colourType === 3 ? [0, 'minsum'] : [0, 1, 2, 3, 4, 'minsum', 'pairs'];
     const overhead = overheadOf(form);
+    let fixedBest = Infinity;
+    let adaptBest = Infinity;
     for (const choice of choices) {
       const data = filteredData(form.samples, width, height, form.bpp, choice);
       const stream = deflateSync(data, SCREEN_OPTS);
       const bytes = stream.length + overhead;
-      if (best === null || bytes < best.bytes) best = { form, data, bytes, streamLen: stream.length };
+      if (typeof choice === 'number') fixedBest = Math.min(fixedBest, bytes);
+      else adaptBest = Math.min(adaptBest, bytes);
+      consider(form, data, bytes, stream.length);
     }
+    if (form.colourType !== 3 && adaptBest <= fixedBest * 1.02) bruteForms.push(form);
   }
-  // Final stream: the optimal-parse deflate, verified by inflating it back. zlib level 9 is
-  // computed only when the optimal parse did not already beat the screen's level-6 stream by
-  // a wide margin (level 9 gains a few percent over level 6 at most, so past that margin it
-  // cannot win), or when the optimal parse failed verification.
-  let winner = null;
-  try {
-    const mine = deflateOptimal(best.data, width * best.form.bpp + 1);
-    const back = inflateSync(mine);
-    let same = back.length === best.data.length;
-    if (same) {
-      for (let i = 0; i < back.length; i++) {
-        if (back[i] !== best.data[i]) {
-          same = false;
-          break;
+  for (const form of bruteForms) {
+    const data = filteredData(form.samples, width, height, form.bpp, 'brute');
+    const stream = deflateSync(data, SCREEN_OPTS);
+    consider(form, data, stream.length + overheadOf(form), stream.length);
+  }
+  // Final stream for one candidate: the optimal-parse deflate, verified by inflating it
+  // back. zlib level 9 is computed only when the optimal parse did not already beat the
+  // screen's level-6 stream by a wide margin (level 9 gains a few percent over level 6
+  // at most, so past that margin it cannot win), or when verification failed.
+  const finish = (cand) => {
+    let stream = null;
+    try {
+      const mine = deflateOptimal(cand.data, width * cand.form.bpp + 1);
+      const back = inflateSync(mine);
+      let same = back.length === cand.data.length;
+      if (same) {
+        for (let i = 0; i < back.length; i++) {
+          if (back[i] !== cand.data[i]) {
+            same = false;
+            break;
+          }
         }
       }
+      if (same) stream = mine;
+    } catch {
+      // fall through to the zlib stream
     }
-    if (same) winner = mine;
-  } catch {
-    // fall through to the zlib stream
+    if (stream === null || stream.length > 0.92 * cand.streamLen) {
+      for (const opts of [FINAL_OPTS, FINAL_OPTS8]) {
+        const z = deflateSync(cand.data, opts);
+        if (stream === null || z.length < stream.length) stream = z;
+      }
+    }
+    return { form: cand.form, stream, total: stream.length + overheadOf(cand.form) };
+  };
+  let winner = finish(best);
+  if (
+    second !== null &&
+    best.data.length <= 1100000 &&
+    second.data.length <= 1100000 &&
+    second.bytes <= best.bytes * 1.015
+  ) {
+    const alt = finish(second);
+    if (alt.total < winner.total) winner = alt;
   }
-  if (winner === null || winner.length > 0.92 * best.streamLen) {
-    const z = deflateSync(best.data, FINAL_OPTS);
-    if (winner === null || z.length < winner.length) winner = z;
-  }
-  return pngBytes(width, height, best.form, winner);
+  return pngBytes(width, height, winner.form, winner.stream);
 }
 
 /* ---------------- run ---------------- */
